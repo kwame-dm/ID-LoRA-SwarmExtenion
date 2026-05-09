@@ -1,0 +1,253 @@
+using FreneticUtilities.FreneticExtensions;
+using Newtonsoft.Json.Linq;
+using SwarmUI.Builtin_ComfyUIBackend;
+using SwarmUI.Core;
+using SwarmUI.Text2Image;
+using SwarmUI.Utils;
+
+namespace IDLoRAExtension;
+
+public class IDLoRAExtension : Extension
+{
+    public static T2IParamGroup IDLoRAGroup;
+
+    public static T2IRegisteredParam<string> SelectedLoRA;
+
+    public static T2IRegisteredParam<double> IdentityGuidanceScale, ReferenceStartPercent, ReferenceEndPercent, LoRAWeight;
+
+    public override void OnInit()
+    {
+        ExtensionAuthor = "kwame-dm";
+        Description = "Adds LTX 2.x ID-LoRA controls and validation for SwarmUI video generation.";
+        License = "Local";
+        Tags = ["parameters", "video"];
+
+        InstallableFeatures.RegisterInstallableFeature(new(
+            "LTX2 ID-LoRA Reference Audio",
+            "ltxv_reference_audio",
+            "https://github.com/ID-LoRA/ID-LoRA-LTX2.3-ComfyUI",
+            "ID-LoRA",
+            "Newer ComfyUI builds include LTXVReferenceAudio natively. If your backend is missing it, update ComfyUI first, or install this fallback ID-LoRA custom-node package. Restart or refresh the backend after installing.\nDo you wish to install?"));
+        ComfyUIBackendExtension.NodeToFeatureMap["LTXVReferenceAudio"] = "ltxv_reference_audio";
+
+        IDLoRAGroup = new("ID-LoRA", Toggles: true, Open: false, IsAdvanced: false, Description: "Controls for LTX 2.x ID-LoRA reference-audio conditioning. Turn on this ID-LoRA group, set Swarm's normal Video Audio Reference, use an LTX 2.x video model, and either select an ID-LoRA here or add one in Swarm's normal LoRA list. Image-to-video is the recommended identity-preserving mode: set Image Creativity to 0 so the first frame remains the visual identity anchor. Text-to-video can use ID-LoRA as an experimental voice/reference-audio mode, but visual identity is not anchored without a first frame. Use Video Audio Reference for the short speaker/voice identity clip; do not use Video Audio Input for ID-LoRA reference voice. If the backend is missing LTXVReferenceAudio, Swarm can offer an installer for the fallback ID-LoRA ComfyUI custom nodes; updating ComfyUI is preferred when possible. For LTX-2.3 ID-LoRA, use the full/dev LTX-2.3 base model. The ID-LoRA docs list ltx-2.3-22b-dev as the base, and local testing confirmed the workflow does not behave properly with the distilled model as the main checkpoint. Distilled LoRA files are for refinement/upscaling rather than as the main base checkpoint. Reference audio around 5 seconds is recommended.");
+        SelectedLoRA = T2IParamTypes.Register<string>(new("[ID-LoRA] LoRA", "Optionally auto-apply one installed ID-LoRA. Leave as None if you already selected one in Swarm's LoRA list. If no ID-LoRA appears here, download one as a LoRA model, then refresh models. CelebVHQ: https://huggingface.co/AviadDahan/LTX-2.3-ID-LoRA-CelebVHQ-3K. TalkVid: https://huggingface.co/AviadDahan/LTX-2.3-ID-LoRA-TalkVid-3K. The LTX-2.3 ID-LoRAs are intended for the LTX-2.3 family, preferably the full/dev base checkpoint for first tests. CelebVHQ was trained on the smaller CelebV-HQ set (2,963 pairs, 1,959 videos, 872 speakers, 512x512) and is a good first choice for clean celebrity-style talking-head identity tests. TalkVid was trained on the larger TalkVid set (11,470 pairs, 5,803 videos, 1,973 speakers, source 1080p/4K with 512x512 latents) and may generalize better to varied talking-video material. The repo's TalkVid results also include a CelebVHQ-to-TalkVid transfer row, so both can be worth trying. The base LTX video model is not auto-downloaded by this extension.",
+            "None", Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 1, GetValues: _ => InstalledIDLoRAOptions()));
+        LoRAWeight = T2IParamTypes.Register<double>(new("[ID-LoRA] LoRA Weight", "Weight used when the ID-LoRA selector auto-applies a LoRA.",
+            "1", Min: -20, Max: 20, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 2, DependNonDefault: SelectedLoRA.Type.ID, Examples: ["0.7", "1", "1.2"]));
+        IdentityGuidanceScale = T2IParamTypes.Register<double>(new("[ID-LoRA] Identity Guidance", "Identity guidance scale passed to LTXVReferenceAudio. The ID-LoRA examples use 3.0 as the default.",
+            "3", Min: 0, Max: 20, Step: 0.1, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 3, Examples: ["1.5", "3", "5"]));
+        ReferenceStartPercent = T2IParamTypes.Register<double>(new("[ID-LoRA] Reference Start", "Start percentage for the reference-audio identity guidance.",
+            "0", Min: 0, Max: 1, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 4, Examples: ["0", "0.1", "0.25"]));
+        ReferenceEndPercent = T2IParamTypes.Register<double>(new("[ID-LoRA] Reference End", "End percentage for the reference-audio identity guidance.",
+            "1", Min: 0, Max: 1, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 5, Examples: ["0.75", "0.9", "1"]));
+
+        WorkflowGenerator.AltImageToVideoPreHandlers.Add(PreImageToVideo);
+        WorkflowGenerator.AltImageToVideoPostHandlers.Add(PostImageToVideo);
+        WorkflowGenerator.AddStep(PreTextToVideo, -16);
+        WorkflowGenerator.AddStep(PostTextToVideo, -5.95);
+    }
+
+    public override void OnShutdown()
+    {
+        WorkflowGenerator.AltImageToVideoPreHandlers.Remove(PreImageToVideo);
+        WorkflowGenerator.AltImageToVideoPostHandlers.Remove(PostImageToVideo);
+        WorkflowGenerator.Steps.RemoveAll(s => s.Action == PreTextToVideo || s.Action == PostTextToVideo);
+    }
+
+    public static void PreImageToVideo(WorkflowGenerator.ImageToVideoGenInfo info)
+    {
+        if (!IsEnabled(info.Generator))
+        {
+            return;
+        }
+        RequireLTX2VideoModel(info);
+        if (!info.Generator.UserInput.TryGet(T2IParamTypes.VideoAudioReference, out _))
+        {
+            throw new SwarmUserErrorException("ID-LoRA is enabled, but Video Audio Reference is empty. Add the reference audio in Swarm's existing Video Audio Reference field.");
+        }
+        if (info.Generator.UserInput.TryGet(T2IParamTypes.VideoAudioInput, out _))
+        {
+            throw new SwarmUserErrorException("ID-LoRA uses Video Audio Reference as the speaker/voice identity clip. Clear Video Audio Input, or disable ID-LoRA for this request.");
+        }
+        ApplySelectedLoRAOrValidate(info.Generator);
+    }
+
+    public static void PostImageToVideo(WorkflowGenerator.ImageToVideoGenInfo info)
+    {
+        if (!IsEnabled(info.Generator))
+        {
+            return;
+        }
+        PatchReferenceAudioNodes(info.Generator);
+    }
+
+    public static void PreTextToVideo(WorkflowGenerator generator)
+    {
+        if (!IsEnabled(generator) || !IsTextToVideoMode(generator))
+        {
+            return;
+        }
+        RequireLTX2BaseModel(generator);
+        RequireReferenceAudioInputs(generator);
+        ApplySelectedLoRAOrValidate(generator);
+    }
+
+    public static void PostTextToVideo(WorkflowGenerator generator)
+    {
+        if (!IsEnabled(generator) || !IsTextToVideoMode(generator))
+        {
+            return;
+        }
+        PatchReferenceAudioNodes(generator);
+    }
+
+    public static void PatchReferenceAudioNodes(WorkflowGenerator generator)
+    {
+        double start = generator.UserInput.Get(ReferenceStartPercent, 0.0);
+        double end = generator.UserInput.Get(ReferenceEndPercent, 1.0);
+        if (start > end)
+        {
+            throw new SwarmUserErrorException("ID-LoRA Reference Start cannot be greater than Reference End.");
+        }
+        int patched = 0;
+        foreach (JProperty nodeProp in generator.Workflow.Properties())
+        {
+            if (nodeProp.Value is not JObject node || node["class_type"]?.ToString() != "LTXVReferenceAudio")
+            {
+                continue;
+            }
+            if (node["inputs"] is not JObject inputs)
+            {
+                continue;
+            }
+            inputs["identity_guidance_scale"] = generator.UserInput.Get(IdentityGuidanceScale, 3.0);
+            inputs["start_percent"] = start;
+            inputs["end_percent"] = end;
+            patched++;
+        }
+        if (patched == 0)
+        {
+            throw new SwarmUserErrorException("ID-LoRA expected Swarm to generate LTXVReferenceAudio, but the node was not present. Make sure the backend has the LTX 2.x Comfy nodes and a Video Audio Reference was provided.");
+        }
+    }
+
+    public static void ApplySelectedLoRAOrValidate(WorkflowGenerator generator)
+    {
+        string selected = generator.UserInput.Get(SelectedLoRA, "None");
+        if (!IsNone(selected))
+        {
+            EnsureSelectedLoRAExists(selected);
+            AddLoRAToRequest(generator, selected, generator.UserInput.Get(LoRAWeight, 1.0));
+        }
+        if (!RequestHasIDLoRA(generator))
+        {
+            throw new SwarmUserErrorException("ID-LoRA is enabled, but no ID-LoRA is selected. Pick one in [ID-LoRA] LoRA or select an ID-LoRA in Swarm's normal LoRA list.");
+        }
+    }
+
+    public static void RequireReferenceAudioInputs(WorkflowGenerator generator)
+    {
+        if (!generator.UserInput.TryGet(T2IParamTypes.VideoAudioReference, out _))
+        {
+            throw new SwarmUserErrorException("ID-LoRA is enabled, but Video Audio Reference is empty. Add the reference audio in Swarm's existing Video Audio Reference field.");
+        }
+        if (generator.UserInput.TryGet(T2IParamTypes.VideoAudioInput, out _))
+        {
+            throw new SwarmUserErrorException("ID-LoRA uses Video Audio Reference as the speaker/voice identity clip. Clear Video Audio Input, or disable ID-LoRA for this request.");
+        }
+    }
+
+    public static bool IsEnabled(WorkflowGenerator generator)
+    {
+        return generator.UserInput.TryGet(IdentityGuidanceScale, out _);
+    }
+
+    public static void RequireLTX2VideoModel(WorkflowGenerator.ImageToVideoGenInfo info)
+    {
+        string compat = info.VideoModel?.ModelClass?.CompatClass?.ID;
+        if (compat != "lightricks-ltx-video-2")
+        {
+            string modelName = info.VideoModel?.Name ?? "(None)";
+            throw new SwarmUserErrorException($"ID-LoRA requires an LTX 2.x video model. Current Video Model '{modelName}' has compat '{compat ?? "unknown"}'.");
+        }
+    }
+
+    public static void RequireLTX2BaseModel(WorkflowGenerator generator)
+    {
+        T2IModel model = generator.UserInput.Get(T2IParamTypes.Model);
+        string compat = model?.ModelClass?.CompatClass?.ID;
+        if (compat != "lightricks-ltx-video-2")
+        {
+            string modelName = model?.Name ?? "(None)";
+            throw new SwarmUserErrorException($"ID-LoRA text-to-video requires an LTX 2.x base model. Current Model '{modelName}' has compat '{compat ?? "unknown"}'.");
+        }
+    }
+
+    public static bool IsTextToVideoMode(WorkflowGenerator generator)
+    {
+        if (generator.UserInput.TryGet(T2IParamTypes.VideoModel, out _))
+        {
+            return false;
+        }
+        T2IModel model = generator.UserInput.Get(T2IParamTypes.Model);
+        return model?.ModelClass?.CompatClass?.ID == "lightricks-ltx-video-2";
+    }
+
+    public static List<string> InstalledIDLoRAOptions()
+    {
+        List<string> result = ["None///Do not auto-apply"];
+        if (!Program.T2IModelSets.TryGetValue("LoRA", out T2IModelHandler handler))
+        {
+            return result;
+        }
+        result.AddRange(handler.AllModelNames.Where(IsIDLoRAName).OrderBy(n => n).Select(n => $"{n}///{n}"));
+        if (result.Count == 1)
+        {
+            result.Add("None///No installed ID-LoRA found");
+        }
+        return result;
+    }
+
+    public static bool RequestHasIDLoRA(WorkflowGenerator generator)
+    {
+        if (!generator.UserInput.TryGet(T2IParamTypes.Loras, out List<string> loras))
+        {
+            return false;
+        }
+        return loras.Any(IsIDLoRAName);
+    }
+
+    public static void AddLoRAToRequest(WorkflowGenerator generator, string lora, double weight)
+    {
+        List<string> loras = generator.UserInput.Get(T2IParamTypes.Loras, []) ?? [];
+        if (loras.Any(existing => string.Equals(existing, lora, StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+        List<string> weights = generator.UserInput.Get(T2IParamTypes.LoraWeights, []) ?? [];
+        loras = [.. loras, lora];
+        weights = [.. weights, weight.ToString(System.Globalization.CultureInfo.InvariantCulture)];
+        generator.UserInput.Set(T2IParamTypes.Loras, loras);
+        generator.UserInput.Set(T2IParamTypes.LoraWeights, weights);
+    }
+
+    public static void EnsureSelectedLoRAExists(string lora)
+    {
+        if (!Program.T2IModelSets.TryGetValue("LoRA", out T2IModelHandler handler) || handler.GetModel(lora) is null)
+        {
+            throw new SwarmUserErrorException($"Selected ID-LoRA '{lora}' was not found in Swarm's LoRA model list. Refresh models or reinstall the LoRA.");
+        }
+    }
+
+    public static bool IsIDLoRAName(string name)
+    {
+        string lower = name.ToLowerFast();
+        return lower.Contains("id-lora") || lower.Contains("idlora");
+    }
+
+    public static bool IsNone(string value)
+    {
+        return string.IsNullOrWhiteSpace(value) || value == "None" || value.StartsWith("None///");
+    }
+}
