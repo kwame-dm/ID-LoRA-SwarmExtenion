@@ -111,6 +111,8 @@ In Swarm's image-to-video UI:
 
 The extension will validate that an LTX 2.x model, a video audio reference, and an ID-LoRA are present before generation.
 
+When `[ID-LoRA] LoRA` is selected, the extension adds that LoRA to Swarm's normal LoRA request internally because that is how Swarm loads LoRA weights. To avoid garbled output from reused metadata, the selected ID-LoRA is treated as the single authoritative ID-LoRA for the request, and duplicate ID-LoRA entries are removed from the normal LoRA list before generation.
+
 ## Text-To-Video
 
 The extension also supports an experimental LTX 2.x text-to-video mode.

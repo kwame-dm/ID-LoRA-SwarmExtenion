@@ -138,7 +138,11 @@ public class IDLoRAExtension : Extension
         if (!IsNone(selected))
         {
             EnsureSelectedLoRAExists(selected);
-            AddLoRAToRequest(generator, selected, generator.UserInput.Get(LoRAWeight, 1.0));
+            SetSingleIDLoRAForRequest(generator, selected, generator.UserInput.Get(LoRAWeight, 1.0));
+        }
+        else
+        {
+            DedupeIDLoRAsForRequest(generator);
         }
         if (!RequestHasIDLoRA(generator))
         {
@@ -218,16 +222,61 @@ public class IDLoRAExtension : Extension
         return loras.Any(IsIDLoRAName);
     }
 
-    public static void AddLoRAToRequest(WorkflowGenerator generator, string lora, double weight)
+    public static void SetSingleIDLoRAForRequest(WorkflowGenerator generator, string lora, double weight)
     {
         List<string> loras = generator.UserInput.Get(T2IParamTypes.Loras, []) ?? [];
-        if (loras.Any(existing => string.Equals(existing, lora, StringComparison.OrdinalIgnoreCase)))
+        List<string> weights = generator.UserInput.Get(T2IParamTypes.LoraWeights, []) ?? [];
+        List<string> newLoras = [];
+        List<string> newWeights = [];
+        for (int i = 0; i < loras.Count; i++)
+        {
+            string existing = loras[i];
+            if (IsIDLoRAName(existing))
+            {
+                continue;
+            }
+            newLoras.Add(existing);
+            newWeights.Add(i < weights.Count ? weights[i] : "1");
+        }
+        newLoras.Add(lora);
+        newWeights.Add(weight.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        generator.UserInput.Set(T2IParamTypes.Loras, newLoras);
+        generator.UserInput.Set(T2IParamTypes.LoraWeights, newWeights);
+    }
+
+    public static void DedupeIDLoRAsForRequest(WorkflowGenerator generator)
+    {
+        List<string> loras = generator.UserInput.Get(T2IParamTypes.Loras, []) ?? [];
+        if (loras.Count <= 1)
         {
             return;
         }
         List<string> weights = generator.UserInput.Get(T2IParamTypes.LoraWeights, []) ?? [];
-        loras = [.. loras, lora];
-        weights = [.. weights, weight.ToString(System.Globalization.CultureInfo.InvariantCulture)];
+        List<string> newLoras = [];
+        List<string> newWeights = [];
+        HashSet<string> seenIDLoRAs = new(StringComparer.OrdinalIgnoreCase);
+        bool changed = false;
+        for (int i = 0; i < loras.Count; i++)
+        {
+            string existing = loras[i];
+            if (IsIDLoRAName(existing))
+            {
+                string key = NormalizeLoRAName(existing);
+                if (!seenIDLoRAs.Add(key))
+                {
+                    changed = true;
+                    continue;
+                }
+            }
+            newLoras.Add(existing);
+            newWeights.Add(i < weights.Count ? weights[i] : "1");
+        }
+        if (!changed)
+        {
+            return;
+        }
+        loras = newLoras;
+        weights = newWeights;
         generator.UserInput.Set(T2IParamTypes.Loras, loras);
         generator.UserInput.Set(T2IParamTypes.LoraWeights, weights);
     }
@@ -244,6 +293,16 @@ public class IDLoRAExtension : Extension
     {
         string lower = name.ToLowerFast();
         return lower.Contains("id-lora") || lower.Contains("idlora");
+    }
+
+    public static string NormalizeLoRAName(string name)
+    {
+        string result = (name ?? "").Replace('\\', '/').Trim();
+        if (result.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        {
+            result = result[..^".safetensors".Length];
+        }
+        return result.ToLowerInvariant();
     }
 
     public static bool IsNone(string value)
