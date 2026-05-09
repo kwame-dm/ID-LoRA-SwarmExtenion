@@ -13,6 +13,8 @@ public class IDLoRAExtension : Extension
 
     public static T2IRegisteredParam<string> SelectedLoRA;
 
+    public static T2IRegisteredParam<bool> EnsureSingleIDLoRA;
+
     public static T2IRegisteredParam<double> IdentityGuidanceScale, ReferenceStartPercent, ReferenceEndPercent, LoRAWeight;
 
     public override void OnInit()
@@ -35,12 +37,14 @@ public class IDLoRAExtension : Extension
             "None", Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 1, GetValues: _ => InstalledIDLoRAOptions()));
         LoRAWeight = T2IParamTypes.Register<double>(new("[ID-LoRA] LoRA Weight", "Weight used when the ID-LoRA selector auto-applies a LoRA.",
             "1", Min: -20, Max: 20, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 2, DependNonDefault: SelectedLoRA.Type.ID, Examples: ["0.7", "1", "1.2"]));
+        EnsureSingleIDLoRA = T2IParamTypes.Register<bool>(new("[ID-LoRA] Ensure Single LoRA", "When enabled, the extension prevents multiple ID-LoRA weights from being applied in one request. This avoids garbled output after Reuse Parameters restores both the dedicated [ID-LoRA] LoRA dropdown and Swarm's normal LoRA list. If [ID-LoRA] LoRA is set to CelebVHQ or TalkVid, that dropdown value wins: existing ID-LoRA entries in Swarm's normal LoRA list are removed, then the selected ID-LoRA is added back once so Swarm can load it normally. If [ID-LoRA] LoRA is None, Swarm's normal LoRA list is allowed, but it must contain exactly one distinct ID-LoRA; exact duplicates are removed and different ID-LoRAs such as CelebVHQ plus TalkVid produce a clear error. Disable this only for deliberate experiments that intentionally stack multiple ID-LoRA weights.",
+            "true", IgnoreIf: "true", Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 3));
         IdentityGuidanceScale = T2IParamTypes.Register<double>(new("[ID-LoRA] Identity Guidance", "Identity guidance scale passed to LTXVReferenceAudio. The ID-LoRA examples use 3.0 as the default.",
-            "3", Min: 0, Max: 20, Step: 0.1, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 3, Examples: ["1.5", "3", "5"]));
+            "3", Min: 0, Max: 20, Step: 0.1, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 4, Examples: ["1.5", "3", "5"]));
         ReferenceStartPercent = T2IParamTypes.Register<double>(new("[ID-LoRA] Reference Start", "Start percentage for the reference-audio identity guidance.",
-            "0", Min: 0, Max: 1, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 4, Examples: ["0", "0.1", "0.25"]));
+            "0", Min: 0, Max: 1, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 5, Examples: ["0", "0.1", "0.25"]));
         ReferenceEndPercent = T2IParamTypes.Register<double>(new("[ID-LoRA] Reference End", "End percentage for the reference-audio identity guidance.",
-            "1", Min: 0, Max: 1, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 5, Examples: ["0.75", "0.9", "1"]));
+            "1", Min: 0, Max: 1, Step: 0.05, Group: IDLoRAGroup, FeatureFlag: "video,ltxv_reference_audio", OrderPriority: 6, Examples: ["0.75", "0.9", "1"]));
 
         WorkflowGenerator.AltImageToVideoPreHandlers.Add(PreImageToVideo);
         WorkflowGenerator.AltImageToVideoPostHandlers.Add(PostImageToVideo);
@@ -135,14 +139,22 @@ public class IDLoRAExtension : Extension
     public static void ApplySelectedLoRAOrValidate(WorkflowGenerator generator)
     {
         string selected = generator.UserInput.Get(SelectedLoRA, "None");
+        bool ensureSingle = generator.UserInput.Get(EnsureSingleIDLoRA, true);
         if (!IsNone(selected))
         {
             EnsureSelectedLoRAExists(selected);
-            SetSingleIDLoRAForRequest(generator, selected, generator.UserInput.Get(LoRAWeight, 1.0));
+            if (ensureSingle)
+            {
+                SetSingleIDLoRAForRequest(generator, selected, generator.UserInput.Get(LoRAWeight, 1.0));
+            }
+            else
+            {
+                AddLoRAIfMissing(generator, selected, generator.UserInput.Get(LoRAWeight, 1.0));
+            }
         }
-        else
+        else if (ensureSingle)
         {
-            DedupeIDLoRAsForRequest(generator);
+            EnsureSingleManualIDLoRA(generator);
         }
         if (!RequestHasIDLoRA(generator))
         {
@@ -244,7 +256,22 @@ public class IDLoRAExtension : Extension
         generator.UserInput.Set(T2IParamTypes.LoraWeights, newWeights);
     }
 
-    public static void DedupeIDLoRAsForRequest(WorkflowGenerator generator)
+    public static void AddLoRAIfMissing(WorkflowGenerator generator, string lora, double weight)
+    {
+        List<string> loras = generator.UserInput.Get(T2IParamTypes.Loras, []) ?? [];
+        string key = NormalizeLoRAName(lora);
+        if (loras.Any(existing => NormalizeLoRAName(existing) == key))
+        {
+            return;
+        }
+        List<string> weights = generator.UserInput.Get(T2IParamTypes.LoraWeights, []) ?? [];
+        loras = [.. loras, lora];
+        weights = [.. weights, weight.ToString(System.Globalization.CultureInfo.InvariantCulture)];
+        generator.UserInput.Set(T2IParamTypes.Loras, loras);
+        generator.UserInput.Set(T2IParamTypes.LoraWeights, weights);
+    }
+
+    public static void EnsureSingleManualIDLoRA(WorkflowGenerator generator)
     {
         List<string> loras = generator.UserInput.Get(T2IParamTypes.Loras, []) ?? [];
         if (loras.Count <= 1)
@@ -255,6 +282,7 @@ public class IDLoRAExtension : Extension
         List<string> newLoras = [];
         List<string> newWeights = [];
         HashSet<string> seenIDLoRAs = new(StringComparer.OrdinalIgnoreCase);
+        List<string> distinctIDLoRAs = [];
         bool changed = false;
         for (int i = 0; i < loras.Count; i++)
         {
@@ -267,9 +295,14 @@ public class IDLoRAExtension : Extension
                     changed = true;
                     continue;
                 }
+                distinctIDLoRAs.Add(existing);
             }
             newLoras.Add(existing);
             newWeights.Add(i < weights.Count ? weights[i] : "1");
+        }
+        if (distinctIDLoRAs.Count > 1)
+        {
+            throw new SwarmUserErrorException($"ID-LoRA found multiple different ID-LoRA models in Swarm's normal LoRA list: {string.Join(", ", distinctIDLoRAs)}. Select exactly one, or choose one in the [ID-LoRA] LoRA dropdown. To intentionally stack ID-LoRAs, disable [ID-LoRA] Ensure Single LoRA.");
         }
         if (!changed)
         {

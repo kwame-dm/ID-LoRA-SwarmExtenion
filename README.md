@@ -111,7 +111,22 @@ In Swarm's image-to-video UI:
 
 The extension will validate that an LTX 2.x model, a video audio reference, and an ID-LoRA are present before generation.
 
-When `[ID-LoRA] LoRA` is selected, the extension adds that LoRA to Swarm's normal LoRA request internally because that is how Swarm loads LoRA weights. To avoid garbled output from reused metadata, the selected ID-LoRA is treated as the single authoritative ID-LoRA for the request, and duplicate ID-LoRA entries are removed from the normal LoRA list before generation.
+## Single LoRA Guard
+
+Swarm loads ID-LoRA weights through its normal LoRA mechanism. That means when `[ID-LoRA] LoRA` is selected, the extension adds that LoRA to Swarm's normal LoRA request internally.
+
+The `[ID-LoRA] Ensure Single LoRA` checkbox is enabled by default to avoid garbled output from duplicate or conflicting ID-LoRA weights, especially after using `Reuse Parameters`.
+
+When `[ID-LoRA] Ensure Single LoRA` is enabled:
+
+- if `[ID-LoRA] LoRA` is set to CelebVHQ or TalkVid, the dropdown wins
+- existing ID-LoRA entries in Swarm's normal LoRA list are removed
+- the dropdown-selected ID-LoRA is added back once so Swarm can load it
+- if `[ID-LoRA] LoRA` is `None`, Swarm's normal LoRA list may be used instead
+- exact duplicate ID-LoRAs in Swarm's normal LoRA list are removed
+- different ID-LoRAs, such as CelebVHQ plus TalkVid, produce a clear validation error
+
+Disable `[ID-LoRA] Ensure Single LoRA` only for deliberate experiments that intentionally stack multiple ID-LoRA weights. In normal use, leave it enabled.
 
 ## Text-To-Video
 
