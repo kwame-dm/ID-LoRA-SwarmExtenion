@@ -206,6 +206,10 @@ public class IDLoRAExtension : Extension
         {
             return false;
         }
+        if (!generator.UserInput.TryGet(T2IParamTypes.Text2VideoFrames, out _))
+        {
+            return false;
+        }
         T2IModel model = generator.UserInput.Get(T2IParamTypes.Model);
         return model?.ModelClass?.CompatClass?.ID == "lightricks-ltx-video-2";
     }
@@ -238,8 +242,12 @@ public class IDLoRAExtension : Extension
     {
         List<string> loras = generator.UserInput.Get(T2IParamTypes.Loras, []) ?? [];
         List<string> weights = generator.UserInput.Get(T2IParamTypes.LoraWeights, []) ?? [];
+        List<string> tencWeights = generator.UserInput.Get(T2IParamTypes.LoraTencWeights, []) ?? [];
+        List<string> confinements = generator.UserInput.Get(T2IParamTypes.LoraSectionConfinement, []) ?? [];
         List<string> newLoras = [];
         List<string> newWeights = [];
+        List<string> newTencWeights = [];
+        List<string> newConfinements = [];
         for (int i = 0; i < loras.Count; i++)
         {
             string existing = loras[i];
@@ -249,11 +257,15 @@ public class IDLoRAExtension : Extension
             }
             newLoras.Add(existing);
             newWeights.Add(i < weights.Count ? weights[i] : "1");
+            newTencWeights.Add(i < tencWeights.Count ? tencWeights[i] : newWeights[^1]);
+            newConfinements.Add(i < confinements.Count ? confinements[i] : "-1");
         }
+        string weightText = weight.ToString(System.Globalization.CultureInfo.InvariantCulture);
         newLoras.Add(lora);
-        newWeights.Add(weight.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        generator.UserInput.Set(T2IParamTypes.Loras, newLoras);
-        generator.UserInput.Set(T2IParamTypes.LoraWeights, newWeights);
+        newWeights.Add(weightText);
+        newTencWeights.Add(weightText);
+        newConfinements.Add("-1");
+        SetLoRALists(generator, newLoras, newWeights, newTencWeights, newConfinements);
     }
 
     public static void AddLoRAIfMissing(WorkflowGenerator generator, string lora, double weight)
@@ -265,10 +277,14 @@ public class IDLoRAExtension : Extension
             return;
         }
         List<string> weights = generator.UserInput.Get(T2IParamTypes.LoraWeights, []) ?? [];
+        List<string> tencWeights = generator.UserInput.Get(T2IParamTypes.LoraTencWeights, []) ?? [];
+        List<string> confinements = generator.UserInput.Get(T2IParamTypes.LoraSectionConfinement, []) ?? [];
+        string weightText = weight.ToString(System.Globalization.CultureInfo.InvariantCulture);
         loras = [.. loras, lora];
-        weights = [.. weights, weight.ToString(System.Globalization.CultureInfo.InvariantCulture)];
-        generator.UserInput.Set(T2IParamTypes.Loras, loras);
-        generator.UserInput.Set(T2IParamTypes.LoraWeights, weights);
+        weights = [.. FillList(weights, loras.Count - 1, "1"), weightText];
+        tencWeights = [.. FillList(tencWeights, loras.Count - 1, weights), weightText];
+        confinements = [.. FillList(confinements, loras.Count - 1, "-1"), "-1"];
+        SetLoRALists(generator, loras, weights, tencWeights, confinements);
     }
 
     public static void EnsureSingleManualIDLoRA(WorkflowGenerator generator)
@@ -279,8 +295,12 @@ public class IDLoRAExtension : Extension
             return;
         }
         List<string> weights = generator.UserInput.Get(T2IParamTypes.LoraWeights, []) ?? [];
+        List<string> tencWeights = generator.UserInput.Get(T2IParamTypes.LoraTencWeights, []) ?? [];
+        List<string> confinements = generator.UserInput.Get(T2IParamTypes.LoraSectionConfinement, []) ?? [];
         List<string> newLoras = [];
         List<string> newWeights = [];
+        List<string> newTencWeights = [];
+        List<string> newConfinements = [];
         HashSet<string> seenIDLoRAs = new(StringComparer.OrdinalIgnoreCase);
         List<string> distinctIDLoRAs = [];
         bool changed = false;
@@ -299,6 +319,8 @@ public class IDLoRAExtension : Extension
             }
             newLoras.Add(existing);
             newWeights.Add(i < weights.Count ? weights[i] : "1");
+            newTencWeights.Add(i < tencWeights.Count ? tencWeights[i] : newWeights[^1]);
+            newConfinements.Add(i < confinements.Count ? confinements[i] : "-1");
         }
         if (distinctIDLoRAs.Count > 1)
         {
@@ -308,10 +330,35 @@ public class IDLoRAExtension : Extension
         {
             return;
         }
-        loras = newLoras;
-        weights = newWeights;
+        SetLoRALists(generator, newLoras, newWeights, newTencWeights, newConfinements);
+    }
+
+    public static List<string> FillList(List<string> list, int count, string defaultValue)
+    {
+        List<string> result = [.. list.Take(count)];
+        while (result.Count < count)
+        {
+            result.Add(defaultValue);
+        }
+        return result;
+    }
+
+    public static List<string> FillList(List<string> list, int count, List<string> defaults)
+    {
+        List<string> result = [.. list.Take(count)];
+        while (result.Count < count)
+        {
+            result.Add(result.Count < defaults.Count ? defaults[result.Count] : "1");
+        }
+        return result;
+    }
+
+    public static void SetLoRALists(WorkflowGenerator generator, List<string> loras, List<string> weights, List<string> tencWeights, List<string> confinements)
+    {
         generator.UserInput.Set(T2IParamTypes.Loras, loras);
         generator.UserInput.Set(T2IParamTypes.LoraWeights, weights);
+        generator.UserInput.Set(T2IParamTypes.LoraTencWeights, tencWeights);
+        generator.UserInput.Set(T2IParamTypes.LoraSectionConfinement, confinements);
     }
 
     public static void EnsureSelectedLoRAExists(string lora)

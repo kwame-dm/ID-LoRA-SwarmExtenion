@@ -38,7 +38,7 @@ The installable feature registration only makes Swarm aware of a fallback custom
 Copy this folder into your SwarmUI extensions folder:
 
 ```text
-SwarmUI/src/Extensions/IDLoRA/
+SwarmUI/src/Extensions/ID-LoRA-SwarmExtenion/
 ```
 
 The folder should contain:
